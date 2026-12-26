@@ -1,0 +1,123 @@
+name: AMC · 同步上游与简体中文校对
+
+on:
+  schedule:
+    - cron: '15 1 * * *'  # 09:15 Asia/Shanghai
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: amc-daily-maintenance
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: MeguminShiro/awa-megumin-alien-center
+
+jobs:
+  sync:
+    name: 同步上游 main
+    if: github.repository == 'BOOGAY/awa-megumin-alien-center' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: 合并上游并验证提交，遇到冲突保留现状
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target=$(gh api "repos/$UPSTREAM/git/ref/heads/main" --jq '.object.sha')
+          [[ "$target" =~ ^[a-f0-9]{40}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          compare="$repo/compare/$target...main?per_page=1"
+          missing=$(gh api "$compare" --jq '.behind_by')
+          if [[ "$missing" != 0 ]]; then
+            # GitHub's merge endpoint refuses conflicts and never force-pushes.
+            gh api --method POST "$repo/merges" --silent \
+              -f base=main -f head="$target" \
+              -f commit_message="Sync upstream main at ${target:0:12}"
+            [[ "$(gh api "$compare" --jq '.behind_by')" == 0 ]]
+          fi
+          echo "已包含上游 [${target:0:12}](https://github.com/$UPSTREAM/commit/$target)，本次同步 $missing 个提交。" >> "$GITHUB_STEP_SUMMARY"
+
+  releases:
+    name: 检查 AMC 正式版
+    # Serialize main writes, but still check releases if the merge failed.
+    needs: sync
+    if: "!cancelled() && github.repository == 'BOOGAY/awa-megumin-alien-center' && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: 查询正式版并记录本次提醒的版本
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          from urllib.parse import quote
+
+          def api(path, *args, payload=None):
+              cmd = ["gh", "api", path, *args]
+              if payload is not None:
+                  cmd.extend(["--method", "PUT", "--input", "-"])
+              return json.loads(subprocess.check_output(cmd, input=payload))
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          upstream = os.environ["UPSTREAM"]
+          path = f"repos/{repo}/contents/.github/amc-releases.json"
+          file = api(path + "?ref=main")
+          state = json.loads(base64.b64decode(file["content"]))
+          seen = set(state["notified"])
+          pages = api(f"repos/{upstream}/releases?per_page=100", "--paginate", "--slurp")
+          new = []
+          for release in sorted((r for page in pages for r in page), key=lambda r: r["published_at"] or ""):
+              if release["draft"] or release["prerelease"] or not release["published_at"]:
+                  continue
+              tag = release["tag_name"]
+              if release["published_at"] <= state["after"] or tag in seen:
+                  continue
+              seen.add(tag)
+              new.append((tag, release["published_at"][:10]))
+
+          if not new:
+              print("没有尚未提醒的新正式版。")
+              raise SystemExit(0)
+
+          lines = ["## 请检查 AMC 简体中文翻译", ""]
+          labels = []
+          for tag, date in new:
+              label = re.sub(r"[^a-zA-Z0-9.+_-]", "_", tag)
+              labels.append(label)
+              url = f"https://github.com/{upstream}/releases/tag/{quote(tag, safe='')}"
+              lines.append(f"- [{label}]({url}) · {date} UTC")
+              state["notified"].append(tag)
+          lines += ["", "请核对 lang.js 新增词条和 center.js 中的界面文字，"
+                    f"可参考[此前的校对清单](https://github.com/{upstream}/issues/6)。"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("\n".join(lines), file=summary)
+
+          content = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode()
+          api(path, payload=json.dumps({
+              "branch": "main", "sha": file["sha"],
+              "message": "Record AMC translation reminders: " + ", ".join(labels),
+              "content": base64.b64encode(content).decode(),
+          }).encode())
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("versions=" + ", ".join(labels), file=output)
+
+      - name: 请检查新版本的简体中文翻译（提醒专用）
+        if: steps.check.outputs.versions != ''
+        env:
+          VERSIONS: ${{ steps.check.outputs.versions }}
+        run: |
+          echo "::error title=请检查简体中文翻译::AMC $VERSIONS 已发布。请查看本次运行摘要中的版本链接和校对清单。"
+          exit 1
